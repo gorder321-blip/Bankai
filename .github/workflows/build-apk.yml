@@ -1,13 +1,8 @@
-name: Build Android APK
+name: Build APK
 
 on:
-  workflow_dispatch:
   push:
-    branches: [main, master]
-
-env:
-  GODOT_VERSION: "4.8"
-  GODOT_STATUS: "stable"
+  workflow_dispatch:
 
 jobs:
   build:
@@ -18,103 +13,99 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: "17"
+          java-version: '17'
 
       - uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
 
       - name: Install Android SDK packages
-        run: |
-          yes | sdkmanager --licenses > /dev/null || true
-          sdkmanager "platform-tools" "build-tools;35.0.1" "platforms;android-35" "cmdline-tools;latest"
+        run: sdkmanager "platforms;android-34" "platforms;android-35" "build-tools;34.0.0" "build-tools;35.0.0"
 
       - name: Download Godot and export templates
         run: |
-          BASE="https://github.com/godotengine/godot-builds/releases/download/${GODOT_VERSION}-${GODOT_STATUS}"
-          wget -q "$BASE/Godot_v${GODOT_VERSION}-${GODOT_STATUS}_linux.x86_64.zip" -O godot.zip
-          wget -q "$BASE/Godot_v${GODOT_VERSION}-${GODOT_STATUS}_export_templates.tpz" -O templates.tpz
-          unzip -q godot.zip
-          mv "Godot_v${GODOT_VERSION}-${GODOT_STATUS}_linux.x86_64" /usr/local/bin/godot
-          chmod +x /usr/local/bin/godot
-          mkdir -p ~/.local/share/godot/export_templates
-          unzip -q templates.tpz
-          mv templates ~/.local/share/godot/export_templates/${GODOT_VERSION}.${GODOT_STATUS}
+          PROJECT=$(find "$PWD" -name project.godot | head -n 1)
+          if [ -z "$PROJECT" ]; then
+            echo "::error::Файл project.godot не найден в репозитории"
+            exit 1
+          fi
+          VER=$(grep 'config/features' "$PROJECT" | grep -oE '"4\.[0-9]+"' | head -n 1 | tr -d '"' || true)
+          VER=${VER:-4.4}
+          echo "PROJECT_DIR=$(dirname "$PROJECT")" >> "$GITHUB_ENV"
+          echo "VER=$VER" >> "$GITHUB_ENV"
+          URL="https://github.com/godotengine/godot/releases/download/$VER-stable"
+          wget -q "$URL/Godot_v$VER-stable_linux.x86_64.zip" -O /tmp/godot.zip
+          wget -q "$URL/Godot_v$VER-stable_export_templates.tpz" -O /tmp/templates.zip
+          unzip -q /tmp/godot.zip -d /tmp
+          sudo mv "/tmp/Godot_v$VER-stable_linux.x86_64" /usr/local/bin/godot
+          DEST="$HOME/.local/share/godot/export_templates/$VER.stable"
+          mkdir -p "$DEST"
+          unzip -q /tmp/templates.zip -d /tmp/tpl
+          mv /tmp/tpl/templates/* "$DEST/"
 
       - name: Create debug keystore and configure Godot
         run: |
-          keytool -genkeypair -v -keystore "$HOME/debug.keystore" -alias androiddebugkey \
-            -storepass android -keypass android -keyalg RSA -keysize 2048 -validity 10000 \
-            -dname "CN=Android Debug,O=Android,C=US"
-          mkdir -p ~/.config/godot
-          cat > ~/.config/godot/editor_settings-4.tres <<SETTINGS
-          [gd_resource type="EditorSettings" format=3]
+          keytool -genkeypair -keystore "$HOME/debug.keystore" -storepass android \
+            -keypass android -alias androiddebugkey -keyalg RSA -keysize 2048 \
+            -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+          mkdir -p "$HOME/.config/godot"
+          for FILE in editor_settings-4.tres "editor_settings-$VER.tres"; do
+            printf '%s\n' \
+              '[gd_resource type="EditorSettings" format=3]' \
+              '' \
+              '[resource]' \
+              "export/android/android_sdk_path = \"$ANDROID_HOME\"" \
+              "export/android/java_sdk_path = \"$JAVA_HOME\"" \
+              "export/android/debug_keystore = \"$HOME/debug.keystore\"" \
+              'export/android/debug_keystore_user = "androiddebugkey"' \
+              'export/android/debug_keystore_pass = "android"' \
+              > "$HOME/.config/godot/$FILE"
+          done
 
-          [resource]
-          export/android/java_sdk_path = "${JAVA_HOME}"
-          export/android/android_sdk_path = "${ANDROID_HOME}"
-          export/android/debug_keystore = "${HOME}/debug.keystore"
-          export/android/debug_keystore_user = "androiddebugkey"
-          export/android/debug_keystore_pass = "android"
-          SETTINGS
-          sed -i 's/^          //' ~/.config/godot/editor_settings-4.tres
-
-      - name: Prepare export preset for CI
+      - name: Prepare project
         run: |
-          # always (re)create the preset in CI, so it works even if export_presets.cfg is missing from the repo
-          cat > export_presets.cfg <<'PRESET'
-          [preset.0]
+          cd "$PROJECT_DIR"
+          if ! grep -q 'import_etc2_astc=true' project.godot; then
+            printf '\n[rendering]\n\ntextures/vram_compression/import_etc2_astc=true\n' >> project.godot
+          fi
+          if ! grep -q 'platform="Android"' export_presets.cfg 2>/dev/null; then
+            printf '%s\n' \
+              '[preset.0]' \
+              'name="Android"' \
+              'platform="Android"' \
+              'runnable=true' \
+              'export_filter="all_resources"' \
+              'include_filter=""' \
+              'exclude_filter=""' \
+              'export_path=""' \
+              '' \
+              '[preset.0.options]' \
+              'gradle_build/use_gradle_build=false' \
+              'architectures/armeabi-v7a=true' \
+              'architectures/arm64-v8a=true' \
+              'package/unique_name="com.example.fanles"' \
+              'package/name="fanles"' \
+              'package/signed=true' \
+              > export_presets.cfg
+          fi
 
-          name="Android"
-          platform="Android"
-          runnable=true
-          advanced_options=false
-          dedicated_server=false
-          custom_features=""
-          export_filter="all_resources"
-          include_filter=""
-          exclude_filter="tools/*"
-          export_path="build/farwood.apk"
-          patches=PackedStringArray()
-          encryption_include_filters=""
-          encryption_exclude_filters=""
-          seed=0
-          encrypt_pck=false
-          encrypt_directory=false
-          script_export_mode=2
-
-          [preset.0.options]
-
-          gradle_build/use_gradle_build=false
-          gradle_build/export_format=0
-          gradle_build/min_sdk="24"
-          gradle_build/target_sdk="35"
-          architectures/armeabi-v7a=false
-          architectures/arm64-v8a=true
-          architectures/x86=false
-          architectures/x86_64=false
-          version/code=1
-          version/name="0.1.0"
-          package/unique_name="com.farwood.game"
-          package/name="Дальний Лес"
-          package/signed=true
-          screen/immersive_mode=true
-          screen/support_small=true
-          screen/support_normal=true
-          screen/support_large=true
-          screen/support_xlarge=true
-          graphics/opengl_debug=false
-          PRESET
-
-      - name: Import project
-        run: godot --headless --import || true
+      - name: Set game name
+        run: |
+          cd "$PROJECT_DIR"
+          sed -i 's/^config\/name=.*/config\/name="fanles"/' project.godot
+          sed -i 's/^package\/name=.*/package\/name="fanles"/' export_presets.cfg
+          sed -i 's/^package\/unique_name=.*/package\/unique_name="com.example.fanles"/' export_presets.cfg
 
       - name: Export APK
         run: |
-          mkdir -p build
-          godot --headless --export-debug "Android" build/farwood.apk
-          ls -la build
+          cd "$PROJECT_DIR"
+          PRESET=$(grep -B2 'platform="Android"' export_presets.cfg | grep '^name=' | head -n 1 | cut -d'"' -f2)
+          godot --headless --import || true
+          godot --headless --export-debug "$PRESET" "$GITHUB_WORKSPACE/fanles.apk"
+          test -f "$GITHUB_WORKSPACE/fanles.apk"
 
       - uses: actions/upload-artifact@v4
         with:
-          name: farwood-apk
-          path: build/farwood.apk
+          name: fanles-apk
+          path: fanles.apk
           
